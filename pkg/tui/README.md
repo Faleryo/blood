@@ -4,7 +4,7 @@ Whole-cell integer retained-frame TUI toolkit (`tui`, `tui.kit`, and low-level `
 
 ## First program
 
-In a project (`blood new app` makes one), run `blood pkg add tui`. It changes nothing yet, and prints what you need to approve: paste the `Dep { ... }` into a `deps` list and the `Grant { ... }` into a `grants` list in `package.blood` (in a workspace, `grants` go in `workspace.blood`). Add `ffi: Ffi {}` too, because `main` talks to the terminal through C calls. Then run `blood pkg lock`. The manifest now looks like this:
+In a project (`blood new app` makes one), run `blood pkg add tui`. It changes nothing yet, and prints what you need to approve: paste the `Dep { ... }` into a `deps` list in `package.blood`. The program below also names `terminal` and `ui.tokens` in its own code, so list both as direct deps too: `blood check` refuses a package you name without a `Dep` (`undeclared_dep`). A direct dep can't also have a `Grant`, so leave out the `Grant` that `blood pkg add tui` prints for `terminal`; you need it only when your code never names `terminal`. Add `ffi: Ffi {}` too, because `main` talks to the terminal through C calls. Then run `blood pkg lock`. The manifest now looks like this:
 
 ```blood
 Package {
@@ -12,8 +12,11 @@ Package {
     version: "0.1.0"
     entry: "app.main"
     ffi: Ffi {}
-    deps: [Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }]
-    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+    deps: [
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood, caps: [] }
+    ]
 }
 ```
 
