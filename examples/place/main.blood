@@ -1,0 +1,196 @@
+/// `place` : montre quels dossiers et fichiers prennent le plus de place.
+namespace place
+
+/// `place [-n N] [DOSSIER]` : classe le contenu de DOSSIER du plus gros au plus petit.
+@derive(cli.Command)
+@cli.Command(name: "place")
+pub struct Args {
+    @cli.Command(short: "n", help: "Nombre de lignes affichees", default: "15")
+    pub count: u64,
+    @cli.Command(positional: true, help: "Dossier a mesurer (par defaut : le dossier courant)")
+    pub dirs: Vec<str>,
+}
+
+/// Une ligne du classement : un fichier ou un dossier directement sous le dossier mesure.
+pub struct Entry {
+    pub name: str,
+    pub bytes: u64,
+    pub is_dir: bool,
+}
+
+/// Le resultat d'une mesure : le classement, le total, et ce qui n'a pas pu etre lu.
+pub struct Report {
+    pub entries: Vec<Entry>,
+    pub total: u64,
+    pub unread: u64,
+}
+
+/// La taille lisible de `n` octets, en base 1024 : `512 o`, `1,5 Ko`, `2,0 Go`.
+pub fn human(n: u64) -> str {
+    let units = ["Ko", "Mo", "Go", "To"]
+    if n < 1024 {
+        return "$n o"
+    }
+    let unit: u64 = 1024
+    let at: u64 = 0
+    while at < 3 && n / unit >= 1024 {
+        unit *= 1024
+        at += 1
+    }
+    let whole = n / unit
+    let tenth = (n % unit) * 10 / unit
+    "$whole,$tenth ${units[at]}"
+}
+
+/// L'etat d'un parcours : le disque mesure, ce qui n'a pas pu etre lu, et les fichiers a
+/// plusieurs noms deja comptes (un fichier a deux noms ne prend la place qu'une fois).
+pub struct Walk {
+    pub dev: u64,
+    pub unread: u64,
+    pub seen: Set<u64>,
+}
+
+/// La somme des tailles des fichiers sous `path`, sans suivre les liens ni sortir du disque
+/// `w.dev`. Ce qui ne peut pas etre lu compte pour zero et s'ajoute a `w.unread`.
+pub fn tree_bytes(path: str, mut w: Walk) -> u64 needs { std.sys.Fs } {
+    let st = try std.sys.Fs.lstat(path)
+    if st is .Ok(s) {
+        if s.dev != w.dev {
+            return 0
+        }
+        if !(s.kind is .Dir) {
+            if s.nlink > 1 && !w.seen.insert(s.inode) {
+                return 0
+            }
+            return s.len
+        }
+        let listed = try std.sys.Fs.list(path)
+        if listed is .Ok(children) {
+            let sum: u64 = 0
+            for child in children {
+                sum += tree_bytes(std.path.join(path, child.name), mut w)
+            }
+            return sum
+        }
+    }
+    w.unread += 1
+    0
+}
+
+/// Mesure chaque entree de `dir` et les classe de la plus grosse a la plus petite.
+pub fn measure(dir: str) -> Report needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = std.sys.Fs.lstat(dir)?
+    let children = std.sys.Fs.list(dir)?
+    let entries: Vec<Entry> = []
+    let total: u64 = 0
+    let w = Walk { dev: root.dev, unread: 0, seen: Set.new() }
+    for child in children {
+        let bytes = tree_bytes(std.path.join(dir, child.name), mut w)
+        total += bytes
+        entries.push(Entry { name: child.name.clone(), bytes, is_dir: child.kind is .Dir })
+    }
+    entries.sort_by { a, b =>
+        match b.bytes.cmp(a.bytes) {
+            .Equal => a.name.cmp(b.name),
+            o => o,
+        }
+    }
+    Report { entries, total, unread: w.unread }
+}
+
+/// Le texte affiche : les `count` plus grosses entrees, puis le total.
+pub fn render(r: Report, count: u64) -> str {
+    let out = ""
+    let shown = std.num.min(r.entries.len(), count)
+    for i in 0..shown {
+        let e = r.entries[i]
+        let size = human(e.bytes)
+        let pad: u64 = if size.len() < 10 { 10 - size.len() } else { 0 }
+        for _ in 0..pad {
+            out.push(" ")
+        }
+        let mark = if e.is_dir { "/" } else { "" }
+        out.push("$size  ${e.name}$mark\n")
+    }
+    let hidden = r.entries.len() - shown
+    if hidden > 0 {
+        out.push("... et $hidden autres\n")
+    }
+    out.push("Total : ${human(r.total)}\n")
+    if r.unread > 0 {
+        out.push("Non lus : ${r.unread}\n")
+    }
+    out
+}
+
+/// L'entree du programme : lit les arguments, mesure, affiche.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = cli.parse<Args>(std.os.args())?
+        let dir = if args.dirs.len() > 0 { args.dirs[0].clone() } else { "." }
+        let report = measure(dir)?
+        std.sys.Stdio.write_out(render(report, args.count))?
+        0
+    } catch {
+        std.sys.IoError { path: p, .. } => {
+            std.sys.Stdio.eprintln("place : impossible de lire $p")
+            1
+        },
+        u => cli.report(u),
+    }
+}
+
+test "tailles lisibles" {
+    assert human(0) == "0 o"
+    assert human(1023) == "1023 o"
+    assert human(1024) == "1,0 Ko"
+    assert human(1536) == "1,5 Ko"
+    assert human(5 * 1024 * 1024) == "5,0 Mo"
+    assert human(3 * 1024 * 1024 * 1024) == "3,0 Go"
+}
+
+test "les arguments par defaut" {
+    let a = cli.parse<Args>([])?
+    assert a.count == 15
+    assert a.dirs.len() == 0
+    let b = cli.parse<Args>(["-n", "3", "/data"])?
+    assert b.count == 3
+    assert b.dirs[0] == "/data"
+}
+
+test "classe du plus gros au plus petit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/photos/2026")?
+        std.sys.Fs.make_dir_all("/d/vide")?
+        std.sys.Fs.write("/d/photos/a.jpg", Vec.filled(3000, 0u8))?
+        std.sys.Fs.write("/d/photos/2026/b.jpg", Vec.filled(2000, 0u8))?
+        std.sys.Fs.write("/d/note.txt", Vec.filled(100, 0u8))?
+        let r = measure("/d")?
+        assert r.total == 5100
+        assert r.unread == 0
+        assert r.entries.len() == 3
+        assert r.entries[0].name == "photos"
+        assert r.entries[0].bytes == 5000
+        assert r.entries[0].is_dir
+        assert r.entries[1].name == "note.txt"
+        assert r.entries[2].name == "vide"
+        assert r.entries[2].bytes == 0
+    }
+}
+
+test "l'affichage coupe a N lignes" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/gros")?
+        std.sys.Fs.write("/d/gros/x", Vec.filled(2048, 0u8))?
+        std.sys.Fs.write("/d/petit", Vec.filled(10, 0u8))?
+        let text = render(measure("/d")?, 1)
+        assert text == "    2,0 Ko  gros/\n... et 1 autres\nTotal : 2,0 Ko\n"
+    }
+}
+
+test "un dossier absent est une erreur" {
+    provide { std.sys.MemFs } {
+        let r = try measure("/absent")
+        assert r.is_err()
+    }
+}

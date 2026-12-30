@@ -1,0 +1,300 @@
+/// `moniteur` : la memoire et le processeur du telephone, en direct dans le terminal.
+namespace moniteur
+
+/// Le seul message possible : redessiner. Aucun bouton ne l'envoie.
+@derive(Copy)
+pub enum Msg { Refresh }
+
+/// La memoire, en kilo-octets, telle que la donne `/proc/meminfo`.
+@derive(Copy, Eq, Show)
+pub struct Mem {
+    pub total: u64,
+    pub available: u64,
+    pub swap_total: u64,
+    pub swap_free: u64,
+}
+
+/// Les compteurs d'un coeur depuis le demarrage : temps occupe et temps total.
+@derive(Copy, Eq, Show)
+pub struct CpuTimes {
+    pub busy: u64,
+    pub total: u64,
+}
+
+/// Tout ce que l'ecran affiche.
+pub struct State {
+    pub mem: Mem,
+    pub load: str,
+    pub prev: Vec<CpuTimes>,
+    pub usage: Vec<u64>,
+    pub sampled_ns: u64,
+    pub error: str,
+}
+
+/// Un etat vide, avant la premiere mesure.
+pub fn State.empty() -> State {
+    State {
+        mem: Mem { total: 0, available: 0, swap_total: 0, swap_free: 0 },
+        load: "",
+        prev: [],
+        usage: [],
+        sampled_ns: 0,
+        error: "",
+    }
+}
+
+/// Le premier nombre de `s`, ou zero s'il n'y en a pas.
+priv fn first_number(s: str) -> u64 {
+    for word in s.trim().split(" ") {
+        if !word.is_empty() {
+            return std.num.parse_u64(word) ?? 0
+        }
+    }
+    0
+}
+
+/// Lit `MemTotal`, `MemAvailable`, `SwapTotal` et `SwapFree` dans le texte de `/proc/meminfo`.
+pub fn parse_meminfo(text: str) -> Mem {
+    let m = Mem { total: 0, available: 0, swap_total: 0, swap_free: 0 }
+    for line in text.lines() {
+        if line.starts_with("MemTotal:") {
+            m.total = first_number(line[9..])
+        } else if line.starts_with("MemAvailable:") {
+            m.available = first_number(line[13..])
+        } else if line.starts_with("SwapTotal:") {
+            m.swap_total = first_number(line[10..])
+        } else if line.starts_with("SwapFree:") {
+            m.swap_free = first_number(line[9..])
+        }
+    }
+    m
+}
+
+/// Lit les lignes `cpu`, `cpu0`, `cpu1`... de `/proc/stat`. La premiere est l'ensemble des coeurs.
+pub fn parse_stat(text: str) -> Vec<CpuTimes> {
+    let out: Vec<CpuTimes> = []
+    for line in text.lines() {
+        if !line.starts_with("cpu") {
+            continue
+        }
+        let total: u64 = 0
+        let idle: u64 = 0
+        let at: u64 = 0
+        for word in line.split(" ") {
+            if word.is_empty() || word.starts_with("cpu") {
+                continue
+            }
+            // Colonnes : user nice system idle iowait irq softirq steal (les suivantes y sont deja comptees).
+            if at < 8 {
+                let n = std.num.parse_u64(word) ?? 0
+                total += n
+                if at == 3 || at == 4 {
+                    idle += n
+                }
+            }
+            at += 1
+        }
+        out.push(CpuTimes { busy: total - idle, total })
+    }
+    out
+}
+
+/// La part de temps occupe entre deux mesures, en pour mille.
+pub fn usage_permille(before: CpuTimes, after: CpuTimes) -> u64 {
+    if after.total <= before.total || after.busy < before.busy {
+        return 0
+    }
+    let p = (after.busy - before.busy) * 1000 / (after.total - before.total)
+    std.num.min(p, 1000)
+}
+
+/// Les trois premieres valeurs de `/proc/loadavg`.
+pub fn parse_load(text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    for word in text.trim().split(" ") {
+        if at < 3 && !word.is_empty() {
+            if at > 0 {
+                out.push("  ")
+            }
+            out.push(word)
+            at += 1
+        }
+    }
+    out
+}
+
+/// Une taille en kilo-octets, lisible : `512 Ko`, `1,5 Mo`, `7,0 Go`.
+pub fn human_kb(kb: u64) -> str {
+    if kb < 1024 {
+        return "$kb Ko"
+    }
+    let unit: u64 = 1024
+    let name = "Mo"
+    if kb / unit >= 1024 {
+        unit *= 1024
+        name = "Go"
+    }
+    let whole = kb / unit
+    let tenth = (kb % unit) * 10 / unit
+    "$whole,$tenth $name"
+}
+
+/// `part` sur `whole`, en pour mille ; zero si `whole` est nul.
+pub fn permille(part: u64, whole: u64) -> u64 {
+    if whole == 0 { 0 } else { std.num.min(part * 1000 / whole, 1000) }
+}
+
+/// Met l'etat a jour a partir des trois textes de `/proc`.
+pub fn apply_sample(mut s: State, meminfo: str, stat: str, loadavg: str) {
+    s.mem = parse_meminfo(meminfo)
+    s.load = parse_load(loadavg)
+    let now = parse_stat(stat)
+    let usage: Vec<u64> = []
+    for i in 0..now.len() {
+        if i < s.prev.len() {
+            usage.push(usage_permille(s.prev[i], now[i]))
+        } else {
+            usage.push(0)
+        }
+    }
+    s.usage = usage
+    s.prev = now
+    s.error = ""
+}
+
+/// Relit `/proc` et met l'etat a jour. Une lecture ratee s'affiche au lieu d'arreter l'ecran.
+pub fn sample(mut s: State) needs { std.sys.Fs } {
+    try {
+        let meminfo = std.sys.Fs.read_text("/proc/meminfo")?
+        let stat = std.sys.Fs.read_text("/proc/stat")?
+        let loadavg = std.sys.Fs.read_text("/proc/loadavg")?
+        apply_sample(mut s, meminfo, stat, loadavg)
+    } catch {
+        std.sys.IoError { path: p, .. } => { s.error = "impossible de lire $p" },
+        std.Malformed { .. } => { s.error = "contenu de /proc illisible" },
+    }
+}
+
+/// Une ligne « nom, valeur » suivie de sa barre.
+priv fn gauge(mut v: tui.View<Msg>, label: str, pm: u64) {
+    v.text(label)
+    v.progress(.{ permille: pm.to_u16() })
+}
+
+/// Un coeur sur une seule ligne : son nom, son pourcentage, puis sa barre.
+priv fn core_row(mut v: tui.View<Msg>, core: u64, pm: u64) {
+    v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+        v.text("  coeur $core  ${pm / 10} %", .{ width: tui.Sizing.fixed(16) })
+        v.progress(.{ permille: pm.to_u16() })
+    }
+}
+
+/// Dessine tout l'ecran a partir de l'etat.
+pub fn draw(s: State, mut v: tui.View<Msg>) {
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("Moniteur du telephone", .{ bold: true })
+        v.text("")
+        let used = s.mem.total - std.num.min(s.mem.available, s.mem.total)
+        let mem_pm = permille(used, s.mem.total)
+        gauge(mut v, "Memoire  ${human_kb(used)} sur ${human_kb(s.mem.total)}  (${mem_pm / 10} %)", mem_pm)
+        if s.mem.swap_total > 0 {
+            let swap_used = s.mem.swap_total - std.num.min(s.mem.swap_free, s.mem.swap_total)
+            let swap_pm = permille(swap_used, s.mem.swap_total)
+            gauge(mut v, "Swap     ${human_kb(swap_used)} sur ${human_kb(s.mem.swap_total)}  (${swap_pm / 10} %)", swap_pm)
+        }
+        v.text("")
+        if s.usage.len() > 0 {
+            gauge(mut v, "Processeur  ${s.usage[0] / 10} %    charge  ${s.load}", s.usage[0])
+            for i in 1..s.usage.len() {
+                core_row(mut v, i - 1, s.usage[i])
+            }
+        }
+        v.text("")
+        if !s.error.is_empty() {
+            v.text("Erreur : ${s.error}", .{ bold: true })
+        }
+        v.text("q pour quitter", .{ dim: true })
+    }
+}
+
+priv fn on_key(ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) { .Quit } else { .None }
+}
+
+/// Le temps entre deux mesures.
+const PERIOD_NS: u64 = 1_000_000_000
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let config = tui.RunConfig { title: "moniteur", tick_ms: 250, mouse: false }
+        let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<Msg>(4)
+        defer std.sync.Channel.release(inbox)
+
+        let state = State.empty()
+        sample(mut state)
+        state.sampled_ns = std.perf.now_ns()
+        let status = tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v =>
+                let now = std.perf.now_ns()
+                if now - s.sampled_ns >= PERIOD_NS {
+                    sample(mut s)
+                    s.sampled_ns = now
+                }
+                draw(s, mut v)
+            },
+            { mut _s, move _msg => tui.Action.Redraw },
+            { _, ev, _ => on_key(ev) },
+        )
+        if status == 0 { 0 } else { 1 }
+    }
+}
+
+const MEMINFO: str = "MemTotal:        7398772 kB\nMemFree:          105000 kB\nMemAvailable:    1849693 kB\nSwapTotal:       4194300 kB\nSwapFree:        1048575 kB\n"
+
+test "lit la memoire" {
+    let m = parse_meminfo(MEMINFO)
+    assert m.total == 7398772
+    assert m.available == 1849693
+    assert m.swap_total == 4194300
+    assert m.swap_free == 1048575
+}
+
+test "lit les coeurs" {
+    let c = parse_stat("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 60 0 30 400 10 0 0 0 0 0\nintr 12345\n")
+    assert c.len() == 2
+    assert c[0] == CpuTimes { busy: 150, total: 1000 }
+    assert c[1] == CpuTimes { busy: 90, total: 500 }
+}
+
+test "calcule l'occupation entre deux mesures" {
+    let a = CpuTimes { busy: 100, total: 1000 }
+    assert usage_permille(a, CpuTimes { busy: 150, total: 1200 }) == 250
+    assert usage_permille(a, a) == 0
+    assert usage_permille(a, CpuTimes { busy: 50, total: 900 }) == 0
+}
+
+test "tailles et charge lisibles" {
+    assert human_kb(512) == "512 Ko"
+    assert human_kb(1536) == "1,5 Mo"
+    assert human_kb(7398772) == "7,0 Go"
+    assert parse_load("1.20 0.90 0.80 2/1500 12345\n") == "1.20  0.90  0.80"
+    assert permille(1, 0) == 0
+}
+
+test "l'ecran montre la memoire et les coeurs" {
+    let s = State.empty()
+    apply_sample(mut s, MEMINFO, "cpu  100 0 50 800 50 0 0 0\ncpu0 100 0 50 800 50 0 0 0\n", "1.20 0.90 0.80 2/1500 1\n")
+    apply_sample(mut s, MEMINFO, "cpu  200 0 50 1200 50 0 0 0\ncpu0 200 0 50 1200 50 0 0 0\n", "1.20 0.90 0.80 2/1500 1\n")
+    let app = tui.TestApp.new<Msg>(70, 20)
+    app.draw { mut v => draw(s, mut v) }
+    assert app.contains("Memoire  5,2 Go sur 7,0 Go  (75 %)")
+    assert app.contains("Swap     2,9 Go sur 3,9 Go  (75 %)")
+    assert app.contains("Processeur  20 %    charge  1.20  0.90  0.80")
+    assert app.contains("  coeur 0  20 %  █")
+    assert app.contains("q pour quitter")
+}

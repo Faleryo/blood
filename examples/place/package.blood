@@ -1,0 +1,5 @@
+/// `place`: a small disk-usage ranking, with in-memory file-system tests.
+Package {
+    name: "place"
+    entry: "place.main"
+}

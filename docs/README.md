@@ -13,4 +13,5 @@ For people working on Blood itself. To learn or use the language, start with [`b
 | [`releasing.md`](releasing.md) | Releasing the compiler and the command-line tools |
 | [`targets.md`](targets.md) | Supported `--target` values, outputs and status |
 | [`windows-bootstrap.md`](windows-bootstrap.md) | Building Blood on Windows |
+| [`android-chroot.fr.md`](android-chroot.fr.md) | Field notes, in French: Blood 0.0.26 in a Debian arm64 chroot on an Android phone |
 | [TLS audit onboarding](../pkg/tls/tls-audit-onboarding.md) | Reviewing `pkg/tls` and `std.crypto` |
