@@ -21,12 +21,33 @@ pub struct CpuTimes {
     pub total: u64,
 }
 
+/// Un coeur en ligne : son numero dans `/proc/stat` et ses compteurs.
+@derive(Copy, Eq, Show)
+pub struct Core {
+    pub id: u64,
+    pub times: CpuTimes,
+}
+
+/// Une lecture de `/proc/stat` : l'ensemble des coeurs, puis chaque coeur en ligne.
+pub struct Stat {
+    pub all: CpuTimes,
+    pub cores: Vec<Core>,
+}
+
+/// L'occupation d'un coeur entre deux mesures, en pour mille.
+@derive(Copy, Eq, Show)
+pub struct CoreUse {
+    pub id: u64,
+    pub permille: u64,
+}
+
 /// Tout ce que l'ecran affiche.
 pub struct State {
     pub mem: Mem,
     pub load: str,
-    pub prev: Vec<CpuTimes>,
-    pub usage: Vec<u64>,
+    pub prev: Stat,
+    pub usage_all: u64,
+    pub usage: Vec<CoreUse>,
     pub sampled_ns: u64,
     pub error: str,
 }
@@ -36,7 +57,8 @@ pub fn State.empty() -> State {
     State {
         mem: Mem { total: 0, available: 0, swap_total: 0, swap_free: 0 },
         load: "",
-        prev: [],
+        prev: Stat { all: CpuTimes { busy: 0, total: 0 }, cores: [] },
+        usage_all: 0,
         usage: [],
         sampled_ns: 0,
         error: "",
@@ -70,33 +92,58 @@ pub fn parse_meminfo(text: str) -> Mem {
     m
 }
 
-/// Lit les lignes `cpu`, `cpu0`, `cpu1`... de `/proc/stat`. La premiere est l'ensemble des coeurs.
-pub fn parse_stat(text: str) -> Vec<CpuTimes> {
-    let out: Vec<CpuTimes> = []
+/// Les compteurs d'une ligne `cpu...` de `/proc/stat`, sans son premier mot. Une valeur
+/// demesuree plafonne au lieu d'arreter le programme.
+priv fn line_times(line: str) -> CpuTimes {
+    let total: u64 = 0
+    let idle: u64 = 0
+    let at: u64 = 0
+    for word in line.split(" ") {
+        if word.is_empty() || word.starts_with("cpu") {
+            continue
+        }
+        // Colonnes : user nice system idle iowait irq softirq steal (les suivantes y sont deja comptees).
+        if at < 8 {
+            let n = std.num.parse_u64(word) ?? 0
+            total = std.u64.saturating_add(total, n)
+            if at == 3 || at == 4 {
+                idle = std.u64.saturating_add(idle, n)
+            }
+        }
+        at += 1
+    }
+    CpuTimes { busy: total - idle, total }
+}
+
+/// Lit `/proc/stat` : la ligne `cpu` est l'ensemble des coeurs, les lignes `cpuN` les coeurs en
+/// ligne. Un coeur eteint n'a pas de ligne : chaque coeur garde donc son numero `N`.
+pub fn parse_stat(text: str) -> Stat {
+    let out = Stat { all: CpuTimes { busy: 0, total: 0 }, cores: [] }
     for line in text.lines() {
         if !line.starts_with("cpu") {
             continue
         }
-        let total: u64 = 0
-        let idle: u64 = 0
-        let at: u64 = 0
-        for word in line.split(" ") {
-            if word.is_empty() || word.starts_with("cpu") {
-                continue
+        let label = first_word(line)
+        if label == "cpu" {
+            out.all = line_times(line)
+        } else {
+            let number: Option<u64> = try std.num.parse_u64(label[3..])
+            if number is .Some(id) {
+                out.cores.push(Core { id, times: line_times(line) })
             }
-            // Colonnes : user nice system idle iowait irq softirq steal (les suivantes y sont deja comptees).
-            if at < 8 {
-                let n = std.num.parse_u64(word) ?? 0
-                total += n
-                if at == 3 || at == 4 {
-                    idle += n
-                }
-            }
-            at += 1
         }
-        out.push(CpuTimes { busy: total - idle, total })
     }
     out
+}
+
+/// Le premier mot de `line`.
+priv fn first_word(line: str) -> str {
+    for word in line.split(" ") {
+        if !word.is_empty() {
+            return word.clone()
+        }
+    }
+    ""
 }
 
 /// La part de temps occupe entre deux mesures, en pour mille.
@@ -145,19 +192,28 @@ pub fn permille(part: u64, whole: u64) -> u64 {
     if whole == 0 { 0 } else { std.num.min(part * 1000 / whole, 1000) }
 }
 
+/// Les compteurs du coeur `id` dans la mesure `stat`, s'il etait en ligne.
+priv fn before(stat: Stat, id: u64) -> Option<CpuTimes> {
+    for core in stat.cores {
+        if core.id == id {
+            return .Some(core.times)
+        }
+    }
+    .None
+}
+
 /// Met l'etat a jour a partir des trois textes de `/proc`.
 pub fn apply_sample(mut s: State, meminfo: str, stat: str, loadavg: str) {
     s.mem = parse_meminfo(meminfo)
     s.load = parse_load(loadavg)
     let now = parse_stat(stat)
-    let usage: Vec<u64> = []
-    for i in 0..now.len() {
-        if i < s.prev.len() {
-            usage.push(usage_permille(s.prev[i], now[i]))
-        } else {
-            usage.push(0)
-        }
+    let usage: Vec<CoreUse> = []
+    for core in now.cores {
+        // Un coeur qui vient de s'allumer n'a pas de mesure d'avant : il part de zero.
+        let permille = if before(s.prev, core.id) is .Some(old) { usage_permille(old, core.times) } else { 0 }
+        usage.push(CoreUse { id: core.id, permille })
     }
+    s.usage_all = if s.prev.all.total > 0 { usage_permille(s.prev.all, now.all) } else { 0 }
     s.usage = usage
     s.prev = now
     s.error = ""
@@ -204,10 +260,10 @@ pub fn draw(s: State, mut v: tui.View<Msg>) {
             gauge(mut v, "Swap     ${human_kb(swap_used)} sur ${human_kb(s.mem.swap_total)}  (${swap_pm / 10} %)", swap_pm)
         }
         v.text("")
-        if s.usage.len() > 0 {
-            gauge(mut v, "Processeur  ${s.usage[0] / 10} %    charge  ${s.load}", s.usage[0])
-            for i in 1..s.usage.len() {
-                core_row(mut v, i - 1, s.usage[i])
+        if s.prev.all.total > 0 {
+            gauge(mut v, "Processeur  ${s.usage_all / 10} %    charge  ${s.load}", s.usage_all)
+            for u in s.usage {
+                core_row(mut v, u.id, u.permille)
             }
         }
         v.text("")
@@ -266,9 +322,29 @@ test "lit la memoire" {
 
 test "lit les coeurs" {
     let c = parse_stat("cpu  100 0 50 800 50 0 0 0 0 0\ncpu0 60 0 30 400 10 0 0 0 0 0\nintr 12345\n")
-    assert c.len() == 2
-    assert c[0] == CpuTimes { busy: 150, total: 1000 }
-    assert c[1] == CpuTimes { busy: 90, total: 500 }
+    assert c.all == CpuTimes { busy: 150, total: 1000 }
+    assert c.cores.len() == 1
+    assert c.cores[0] == Core { id: 0, times: CpuTimes { busy: 90, total: 500 } }
+}
+
+test "un coeur eteint ne decale pas les autres" {
+    let s = State.empty()
+    apply_sample(mut s, MEMINFO, "cpu  0 0 0 300 0 0 0 0\ncpu0 0 0 0 100 0 0 0 0\ncpu1 0 0 0 100 0 0 0 0\ncpu2 0 0 0 100 0 0 0 0\n", "0 0 0 1/1 1\n")
+    // cpu1 s'eteint ; cpu2 travaille a moitie.
+    apply_sample(mut s, MEMINFO, "cpu  50 0 0 450 0 0 0 0\ncpu0 0 0 0 200 0 0 0 0\ncpu2 50 0 0 150 0 0 0 0\n", "0 0 0 1/1 1\n")
+    assert s.usage.len() == 2
+    assert s.usage[0] == CoreUse { id: 0, permille: 0 }
+    assert s.usage[1] == CoreUse { id: 2, permille: 500 }
+    // cpu1 se rallume : pas de mesure d'avant, il part de zero.
+    apply_sample(mut s, MEMINFO, "cpu  60 0 0 700 0 0 0 0\ncpu0 0 0 0 300 0 0 0 0\ncpu1 9 0 0 1 0 0 0 0\ncpu2 50 0 0 250 0 0 0 0\n", "0 0 0 1/1 1\n")
+    assert s.usage[1] == CoreUse { id: 1, permille: 0 }
+}
+
+test "un /proc/stat aberrant ne plante pas" {
+    let c = parse_stat("cpu 18446744073709551615 1 2 3\ncpuX 1 2 3\n\ncpu7\n")
+    assert c.all.total == std.u64.MAX
+    assert c.cores.len() == 1
+    assert c.cores[0].id == 7
 }
 
 test "calcule l'occupation entre deux mesures" {

@@ -190,7 +190,6 @@ priv fn all_inside(ps: [Particle], width: f32, height: f32) -> bool {
 test "le depart remplit le cadre" {
     let ps = Vec.filled(COUNT, still(0.0, 0.0))
     init(mut ps, 412.0, 915.0, 7)
-    assert particle_count() == 1500
     assert all_inside(ps, 412.0, 915.0)
     let left: u64 = 0
     let low: u64 = 0

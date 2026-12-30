@@ -57,7 +57,9 @@ curl -i http://127.0.0.1:8787/liens/k3x9q2a
 
 ## Reponses d'erreur
 
-Le corps est `{"erreur": "..."}`, sauf pour 413, repondu par la bibliotheque.
+Les refus decides par l'exemple ont un corps `{"erreur": "..."}`. Ceux que `pkg/http` decide
+avant d'appeler une route sont en texte simple : un chemin qui ne correspond a aucune route
+(404), une methode non prevue (405), un `%` mal forme (400), un corps trop gros (413).
 
 - 400 : JSON illisible, ou adresse refusee (ecrire `%20` pour un espace, `%C3%A9` pour un accent).
 - 404 : code inconnu.
@@ -69,6 +71,9 @@ Le corps est `{"erreur": "..."}`, sauf pour 413, repondu par la bibliotheque.
 - La base ne peut pas vivre sur le stockage partage d'Android : `bsqlite` n'arrive pas a y
   ecrire, et le programme refuse de demarrer. Voir
   [`docs/android-chroot.fr.md`](../../docs/android-chroot.fr.md).
+- Une page web ouverte sur la meme machine peut creer des liens : `POST /liens` accepte
+  n'importe quel `Content-Type`, donc aussi un envoi de formulaire venu d'un autre site. Elle ne
+  peut pas lire la reponse.
 - D'apres la documentation de `pkg/http`, un plantage dans une route arrete tout le serveur.
 - Pas essaye : coupure de courant, longue duree, client lent, Ctrl-C au clavier (seul `kill`).
 

@@ -26,6 +26,8 @@ Linux seulement : les chiffres viennent de `/proc/meminfo`, `/proc/stat` et `/pr
 - Le dessin est rejouable : il ne depend que de l'etat, et l'etat ne change que par `sample`.
 - `tui.TestApp` : un test dessine l'ecran en memoire et verifie le texte et les barres, sans
   terminal.
+- Chaque coeur garde le numero de sa ligne `cpuN` : sur un telephone, un coeur qui s'eteint
+  disparait de `/proc/stat`, et les autres ne doivent pas se decaler.
 - Les trois `Dep` qu'il faut dans `package.blood` des que le code nomme `terminal` et `ui.tokens`.
   Sans eux, `blood check` refuse avec `undeclared_dep`.
 
@@ -44,5 +46,5 @@ blood build -o /tmp/moniteur
 `blood pkg lock` telecharge `tui`, `terminal` et `ui.tokens` a la version du compilateur et ecrit
 `package.lock`.
 
-Verifie avec Blood 0.0.26 sur Linux arm64 : 5 tests, puis le programme lance dans un
+Verifie avec Blood 0.0.26 sur Linux arm64 : 7 tests, puis le programme lance dans un
 pseudo-terminal de 70 colonnes sur 26 lignes (l'ecran se met a jour et `q` rend le code 0).
