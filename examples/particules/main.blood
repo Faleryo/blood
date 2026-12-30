@@ -1,0 +1,340 @@
+/// `particules` : la physique d'une nuee de points qu'on touche du doigt, compilee en WebAssembly.
+///
+/// Tout l'etat tient dans une tranche de `Particle` que la page alloue une fois. Aucune
+/// allocation pendant l'animation. Les longueurs sont en pixels CSS, les durees en secondes.
+namespace particules
+
+/// Une particule : sa position et sa vitesse. La page lit quatre `f32` de suite par particule.
+@repr(C)
+@derive(Copy)
+pub struct Particle {
+    pub x: f32,
+    pub y: f32,
+    pub vx: f32,
+    pub vy: f32,
+}
+
+/// Le doigt : ou il est, et s'il touche l'ecran.
+@derive(Copy)
+pub struct Finger {
+    pub x: f32,
+    pub y: f32,
+    pub down: bool,
+}
+
+const COUNT: u64 = 1500
+/// La vitesse vers laquelle chaque particule revient quand personne ne la touche.
+const CRUISE: f32 = 18.0
+const MAX_SPEED: f32 = 900.0
+/// Le plus long pas simule : apres une pause, la nuee ne saute pas.
+const MAX_DT: f32 = 0.05
+/// Le doigt attire entre CORE et REACH, et repousse en dessous de CORE.
+const REACH: f32 = 190.0
+const CORE: f32 = 48.0
+const PULL: f32 = 1500.0
+const SWIRL: f32 = 1100.0
+const PUSH: f32 = 3600.0
+/// Le frottement, par seconde : plus fort sous le doigt, pour que la ronde reste sage.
+const DRAG_FREE: f32 = 1.2
+const DRAG_HELD: f32 = 3.0
+/// La part de vitesse gardee apres un rebond.
+const BOUNCE: f32 = 0.9
+const MAX_SIDE: f32 = 100000.0
+
+/// Un cote de cadre utilisable : jamais nul, illisible ou demesure.
+priv fn side(v: f32) -> f32 {
+    if !(v >= 1.0) {
+        return 1.0
+    }
+    std.f32.min(v, MAX_SIDE)
+}
+
+priv fn finite_or(v: f32, other: f32) -> f32 {
+    if v.is_finite() { v } else { other }
+}
+
+/// Ramene la position `at` dans `[0, max]` et renvoie la vitesse vers l'interieur.
+priv fn bounce(mut at: f32, mut speed: f32, max: f32) {
+    if at < 0.0 {
+        at = -at
+        speed = std.f32.abs(speed) * BOUNCE
+    } else if at > max {
+        at = 2.0 * max - at
+        speed = -std.f32.abs(speed) * BOUNCE
+    }
+    at = std.f32.clamp(at, 0.0, max)
+}
+
+/// La particule numero `i` apres `dt` secondes, `dt`, `w` et `h` etant deja surs.
+/// Les nombres illisibles sont repares avant tout calcul.
+priv fn advance(start: Particle, i: u64, dt: f32, w: f32, h: f32, finger: Finger) -> Particle {
+    let p = start
+    p.x = finite_or(p.x, w * 0.5)
+    p.y = finite_or(p.y, h * 0.5)
+    p.vx = std.f32.clamp(finite_or(p.vx, 0.0), -MAX_SPEED, MAX_SPEED)
+    p.vy = std.f32.clamp(finite_or(p.vy, 0.0), -MAX_SPEED, MAX_SPEED)
+    // Une direction de secours, qui alterne, pour une particule arretee ou sous le doigt.
+    let turn: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+    if dt > 0.0 {
+        let drag = DRAG_FREE
+        if finger.down {
+            let dx = finger.x - p.x
+            let dy = finger.y - p.y
+            let d2 = dx * dx + dy * dy
+            // Faux aussi quand le doigt est si loin que d2 deborde.
+            if d2 < REACH * REACH {
+                drag = DRAG_HELD
+                let d = d2.sqrt()
+                let nx = turn
+                let ny: f32 = 0.0
+                if d > 0.001 {
+                    nx = dx / d
+                    ny = dy / d
+                }
+                let near = 1.0 - d / REACH
+                // Chacune repond un peu differemment, sinon elles finissent superposees.
+                let grain = 0.7 + 0.6 * (i.to_f32() * 0.618034).rem_euclid(1.0)
+                let pull = PULL * grain * near - PUSH * std.f32.max(0.0, 1.0 - d / CORE)
+                let swirl = SWIRL * grain * near
+                p.vx += (nx * pull - ny * swirl) * dt
+                p.vy += (ny * pull + nx * swirl) * dt
+            }
+        }
+        let speed = (p.vx * p.vx + p.vy * p.vy).sqrt()
+        if speed > 0.001 {
+            let aim = CRUISE + (speed - CRUISE) / (1.0 + drag * dt)
+            let k = std.f32.min(aim, MAX_SPEED) / speed
+            p.vx *= k
+            p.vy *= k
+        } else {
+            p.vx = turn * CRUISE
+        }
+        p.x += p.vx * dt
+        p.y += p.vy * dt
+    }
+    bounce(mut p.x, mut p.vx, w)
+    bounce(mut p.y, mut p.vy, h)
+    p
+}
+
+/// Place les particules au hasard dans le cadre, a partir de `seed`.
+pub fn scatter(mut ps: [Particle], width: f32, height: f32, seed: u32) {
+    let w = side(width)
+    let h = side(height)
+    let rng = std.rand.seeded(seed.to_u64())
+    for p in mut ps {
+        p.x = rng.range_f32(0.0, w)
+        p.y = rng.range_f32(0.0, h)
+        p.vx = rng.range_f32(-CRUISE, CRUISE)
+        p.vy = rng.range_f32(-CRUISE, CRUISE)
+    }
+}
+
+/// Le nombre de particules.
+@export("particle_count")
+pub fn particle_count() -> u32 {
+    COUNT.to_u32()
+}
+
+/// `scatter`, pour la page.
+@export("init")
+pub fn init(mut ps: [Particle], width: f32, height: f32, seed: u32) {
+    scatter(mut ps, width, height, seed)
+}
+
+/// Avance la nuee de `dt` secondes avec le doigt en `(fx, fy)`, pose ou non. Un `dt` trop
+/// long est raccourci a `MAX_DT`, un `dt` negatif ou illisible vaut zero.
+@export("step")
+pub fn step(mut ps: [Particle], dt: f32, width: f32, height: f32, fx: f32, fy: f32, down: bool) {
+    let w = side(width)
+    let h = side(height)
+    let safe_dt = if dt > 0.0 { std.f32.min(dt, MAX_DT) } else { 0.0 }
+    let finger = Finger { x: fx, y: fy, down: down && fx.is_finite() && fy.is_finite() }
+    for i in 0..ps.len() {
+        ps[i] = advance(ps[i], i, safe_dt, w, h, finger)
+    }
+}
+
+/// Le cadre change de taille : chaque particule garde sa place relative.
+@export("resize")
+pub fn resize(mut ps: [Particle], old_width: f32, old_height: f32, width: f32, height: f32) {
+    let w = side(width)
+    let h = side(height)
+    for p in mut ps {
+        p.x = std.f32.clamp(finite_or(p.x, 0.0) / side(old_width) * w, 0.0, w)
+        p.y = std.f32.clamp(finite_or(p.y, 0.0) / side(old_height) * h, 0.0, h)
+    }
+}
+
+priv fn still(x: f32, y: f32) -> Particle {
+    Particle { x, y, vx: 0.0, vy: 0.0 }
+}
+
+priv fn cloud(width: f32, height: f32) -> Vec<Particle> {
+    let ps = Vec.filled(COUNT, still(0.0, 0.0))
+    scatter(mut ps, width, height, 7)
+    ps
+}
+
+/// Vrai si toutes les particules sont dans le cadre avec des nombres finis.
+priv fn all_inside(ps: [Particle], width: f32, height: f32) -> bool {
+    for p in ps {
+        let finite = p.x.is_finite() && p.y.is_finite() && p.vx.is_finite() && p.vy.is_finite()
+        if !finite || p.x < 0.0 || p.x > width || p.y < 0.0 || p.y > height {
+            return false
+        }
+    }
+    true
+}
+
+test "le depart remplit le cadre" {
+    let ps = Vec.filled(COUNT, still(0.0, 0.0))
+    init(mut ps, 412.0, 915.0, 7)
+    assert particle_count() == 1500
+    assert all_inside(ps, 412.0, 915.0)
+    let left: u64 = 0
+    let low: u64 = 0
+    for p in ps {
+        if p.x < 206.0 { left += 1 }
+        if p.y > 457.0 { low += 1 }
+    }
+    assert left > 600 && left < 900
+    assert low > 600 && low < 900
+}
+
+test "rien ne sort du cadre apres beaucoup de pas" {
+    let ps = cloud(412.0, 915.0)
+    for i in 0..3000u64 {
+        let t = i.to_f32()
+        let fx = (t * 7.0).rem_euclid(412.0)
+        let fy = (t * 3.0).rem_euclid(915.0)
+        step(mut ps, 0.016, 412.0, 915.0, fx, fy, i % 200 < 150)
+    }
+    assert all_inside(ps, 412.0, 915.0)
+}
+
+test "un dt enorme, nul, negatif ou absurde ne casse rien" {
+    let ps = cloud(412.0, 915.0)
+    for dt in [1000000.0f32, std.f32.MAX, std.f32.INFINITY, 0.0, -1.0, std.f32.NEG_INFINITY, std.f32.NAN] {
+        for _ in 0..50 {
+            step(mut ps, dt, 412.0, 915.0, 200.0, 400.0, true)
+        }
+        assert all_inside(ps, 412.0, 915.0)
+    }
+}
+
+test "un dt enorme vaut le plus long pas permis" {
+    let a = [Particle { x: 100.0, y: 100.0, vx: 40.0, vy: -20.0 }]
+    let b = [Particle { x: 100.0, y: 100.0, vx: 40.0, vy: -20.0 }]
+    step(mut a, 30.0, 412.0, 915.0, 0.0, 0.0, false)
+    step(mut b, MAX_DT, 412.0, 915.0, 0.0, 0.0, false)
+    assert a[0].x == b[0].x && a[0].y == b[0].y
+    assert a[0].x > 100.0 && a[0].x < 103.0
+}
+
+test "un dt nul ne deplace rien" {
+    let ps = [Particle { x: 100.0, y: 100.0, vx: 40.0, vy: -20.0 }]
+    step(mut ps, 0.0, 412.0, 915.0, 110.0, 100.0, true)
+    assert ps[0].x == 100.0 && ps[0].y == 100.0
+    assert ps[0].vx == 40.0 && ps[0].vy == -20.0
+}
+
+test "un doigt hors du cadre ou illisible ne casse rien" {
+    let ps = cloud(412.0, 915.0)
+    let spots: [f32; 6] = [-500.0, 5000.0, std.f32.MAX, std.f32.INFINITY, std.f32.NAN, -0.0]
+    for at in spots {
+        for _ in 0..100 {
+            step(mut ps, 0.016, 412.0, 915.0, at, at, true)
+            step(mut ps, 0.016, 412.0, 915.0, -40.0, 300.0, true)
+        }
+        assert all_inside(ps, 412.0, 915.0)
+    }
+}
+
+test "le doigt attire les particules proches et pas les lointaines" {
+    let ps = [still(100.0, 100.0), still(100.0, 800.0)]
+    for _ in 0..10 {
+        step(mut ps, 0.016, 412.0, 915.0, 200.0, 100.0, true)
+    }
+    assert ps[0].x > 105.0
+    assert ps[1].x < 104.0 && ps[1].y == 800.0
+}
+
+test "tout pres du doigt les particules sont repoussees" {
+    let ps = [still(190.0, 400.0), still(200.0, 400.0)]
+    for _ in 0..5 {
+        step(mut ps, 0.016, 412.0, 915.0, 200.0, 400.0, true)
+    }
+    assert ps[0].x < 188.0
+    assert std.f32.abs(ps[1].x - 200.0) > 2.0
+}
+
+test "le doigt leve ne fait rien" {
+    let a = [still(100.0, 100.0)]
+    let b = [still(100.0, 100.0)]
+    step(mut a, 0.016, 412.0, 915.0, 110.0, 100.0, false)
+    step(mut b, 0.016, 412.0, 915.0, 4000.0, 4000.0, false)
+    assert a[0].x == b[0].x && a[0].y == b[0].y
+}
+
+test "les bords font rebondir" {
+    let ps = [Particle { x: 1.0, y: 914.0, vx: -300.0, vy: 300.0 }]
+    step(mut ps, 0.05, 412.0, 915.0, 0.0, 0.0, false)
+    assert ps[0].x >= 0.0 && ps[0].vx > 0.0
+    assert ps[0].y <= 915.0 && ps[0].vy < 0.0
+}
+
+test "la vitesse revient au calme" {
+    let ps = [Particle { x: 200.0, y: 400.0, vx: 900.0, vy: 0.0 }]
+    for _ in 0..600 {
+        step(mut ps, 0.016, 412.0, 915.0, 0.0, 0.0, false)
+    }
+    let speed = (ps[0].vx * ps[0].vx + ps[0].vy * ps[0].vy).sqrt()
+    assert speed > 17.0 && speed < 20.0
+}
+
+test "un etat abime est repare au pas suivant" {
+    let ps = [
+        Particle { x: std.f32.NAN, y: std.f32.INFINITY, vx: std.f32.NAN, vy: std.f32.NEG_INFINITY },
+        Particle { x: -50.0, y: 4000.0, vx: std.f32.MAX, vy: -std.f32.MAX },
+    ]
+    step(mut ps, 0.016, 412.0, 915.0, 0.0, 0.0, false)
+    assert all_inside(ps, 412.0, 915.0)
+}
+
+test "un cadre nul ou illisible reste sans danger" {
+    let ps = cloud(412.0, 915.0)
+    for side in [0.0f32, -5.0, std.f32.NAN] {
+        step(mut ps, 0.016, side, side, 10.0, 10.0, true)
+        assert all_inside(ps, 1.0, 1.0)
+    }
+    step(mut ps, 0.016, std.f32.INFINITY, std.f32.INFINITY, 10.0, 10.0, true)
+    assert all_inside(ps, MAX_SIDE, MAX_SIDE)
+}
+
+test "changer de taille garde les places relatives" {
+    let ps = [still(103.0, 915.0), still(412.0, 0.0)]
+    resize(mut ps, 412.0, 915.0, 824.0, 366.0)
+    assert ps[0].x == 206.0 && ps[0].y == 366.0
+    assert ps[1].x == 824.0 && ps[1].y == 0.0
+}
+
+test "aucune allocation pendant l'animation" {
+    let ps = cloud(412.0, 915.0)
+    let before = std.perf.heap_allocs()
+    for _ in 0..200 {
+        step(mut ps, 0.016, 412.0, 915.0, 200.0, 400.0, true)
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "le doigt ne colle pas les particules les unes aux autres" {
+    // Deux particules parties du meme point : leur numero suffit a les separer.
+    let ps = [still(120.0, 400.0), still(0.0, 0.0), still(120.0, 400.0)]
+    for _ in 0..600 {
+        step(mut ps, 0.016, 412.0, 915.0, 200.0, 400.0, true)
+    }
+    let dx = ps[0].x - ps[2].x
+    let dy = ps[0].y - ps[2].y
+    assert (dx * dx + dy * dy).sqrt() > 4.0
+}

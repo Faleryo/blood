@@ -1,0 +1,109 @@
+/// Les routes HTTP de `liens` : elles traduisent les regles en reponses.
+namespace liens
+
+/// Taille maximale d'un corps de requete, en octets.
+pub const CORPS_MAX: u64 = 16384
+
+/// Le corps de `POST /liens`.
+@derive(std.Json)
+pub struct Demande {
+    pub url: str,
+}
+
+/// La reponse a une creation.
+@derive(std.Json)
+pub struct Cree {
+    pub code: str,
+    pub url: str,
+}
+
+/// La reponse a un refus.
+@derive(std.Json)
+pub struct Message {
+    pub erreur: str,
+}
+
+@derive(http.Api)
+pub service Liens {
+    @http.post(path: "/liens", max_body: 16384)
+    @http.raw_body(corps)
+    fn nouveau(corps: Vec<u8>) -> http.Response
+
+    @http.get(path: "/liens/{code}")
+    fn compteur(code: str) -> http.Response
+
+    @http.get(path: "/{code}")
+    @http.request(req)
+    fn suivre(code: str, req: http.Request) -> http.Response
+}
+
+priv fn refus(status: u16, message: str) -> http.Response {
+    http.Response.json(status, Message { erreur: message.clone() })
+}
+
+priv fn inconnu() -> http.Response {
+    refus(404, "lien inconnu")
+}
+
+/// Le detail d'une panne va sur la sortie d'erreur, jamais dans la reponse.
+priv fn panne(detail: str) -> http.Response needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("liens : $detail")
+    refus(500, "erreur interne")
+}
+
+priv fn redirection(url: str) -> http.Response {
+    http.Response.status(302).with_header("Location", url)
+}
+
+/// L'adresse demandee dans le corps, ou `None` si ce n'est pas le JSON attendu.
+priv fn adresse_demandee(corps: [u8]) -> Option<str> {
+    try {
+        let texte = std.bytes.to_str(corps)?
+        let demande = std.json.decode<Demande>(texte)?
+        .Some(demande.url.clone())
+    } catch {
+        std.Malformed { .. } => .None,
+        std.json.Bad { .. } => .None,
+    }
+}
+
+pub layer Liens.Serveur: Liens needs { sql.Db, Tirage, std.sys.Stdio } {
+    fn nouveau(corps: Vec<u8>) -> http.Response {
+        // Le vrai serveur refuse deja ce corps (`max_body`) ; ceci vaut aussi sans socket.
+        if corps.len() > CORPS_MAX {
+            return refus(413, "corps trop gros")
+        }
+        let .Some(url) = adresse_demandee(corps.view_of()) else {
+            return refus(400, "JSON illisible : attendu {\"url\": \"https://...\"}")
+        }
+        try {
+            let lien = creer(url)?
+            http.Response.json(201, Cree { code: lien.code.clone(), url: lien.url.clone() })
+        } catch {
+            Refus { raison } => refus(400, raison.message()),
+            PlusDeCode {} => panne("aucun code libre"),
+            std.os.Errno { code } => panne("hasard du systeme : erreur $code"),
+            e => panne("base : $e"),
+        }
+    }
+
+    fn compteur(code: str) -> http.Response {
+        try {
+            let .Some(lien) = lire(code)? else { return inconnu() }
+            http.Response.json(200, lien)
+        } catch {
+            e => panne("base : $e"),
+        }
+    }
+
+    /// `HEAD` passe aussi par ici : il annonce la redirection sans compter de clic.
+    fn suivre(code: str, req: http.Request) -> http.Response {
+        try {
+            let url = if req.method() is .Head { chercher(code)? } else { cliquer(code)? }
+            let .Some(adresse) = url else { return inconnu() }
+            redirection(adresse)
+        } catch {
+            e => panne("base : $e"),
+        }
+    }
+}

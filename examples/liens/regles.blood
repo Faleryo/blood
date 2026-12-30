@@ -1,0 +1,149 @@
+/// Les regles de `liens`, sans serveur : verifier une adresse, creer, cliquer, lire.
+namespace liens
+
+/// Longueur maximale d'une adresse acceptee.
+pub const URL_MAX: u64 = 2000
+
+/// Longueur d'un code court.
+pub const LONGUEUR_CODE: u64 = 7
+
+/// Nombre de codes tires avant d'abandonner quand ils sont tous pris.
+priv const ESSAIS: u64 = 10
+
+/// Les caracteres d'un code court.
+priv const ALPHABET: str = "abcdefghijklmnopqrstuvwxyz0123456789"
+
+/// Un lien enregistre.
+@derive(sql.Row, std.Json, Eq, Show)
+pub struct Lien {
+    pub code: str,
+    pub url: str,
+    pub clics: i64,
+}
+
+/// L'adresse est refusee, et pourquoi.
+@derive(Copy, Eq, Show)
+pub struct Refus {
+    pub raison: Raison,
+}
+
+/// Les raisons de refuser une adresse.
+@derive(Copy, Eq, Show)
+pub enum Raison {
+    Vide,
+    TropLongue,
+    Caractere,
+    Schema,
+    SansHote,
+}
+
+/// Aucun code libre trouve apres plusieurs essais.
+@derive(Copy, Eq, Show)
+pub struct PlusDeCode {}
+
+/// La phrase montree a la personne dont l'adresse est refusee.
+pub fn Raison.message(r: Raison) -> str {
+    match r {
+        .Vide => "l'adresse est vide",
+        .TropLongue => "l'adresse depasse $URL_MAX caracteres",
+        .Caractere => "l'adresse contient un espace, une barre inverse ou un caractere non ASCII",
+        .Schema => "l'adresse doit commencer par http:// ou https://",
+        .SansHote => "l'adresse n'a pas de nom d'hote valide",
+    }
+}
+
+/// Le nom d'hote est lu par `std.url`, mais seulement apres des controles sur le texte : son
+/// analyseur est tolerant comme un navigateur (`http:exemple` et `http:///page` passeraient).
+/// Les caracteres de controle sont refuses : l'adresse finit dans l'en-tete `Location`.
+pub fn verifier_url(url: str) fails { Refus } {
+    if url.len() == 0 {
+        fail Refus { raison: .Vide }
+    }
+    if url.len() > URL_MAX {
+        fail Refus { raison: .TropLongue }
+    }
+    for i in 0..url.len() {
+        let c = url.byte(i)
+        if c <= ' ' || c > '~' || c == '\\' {
+            fail Refus { raison: .Caractere }
+        }
+    }
+    let debut: u64 = if commence_par(url, "http://") {
+        7
+    } else if commence_par(url, "https://") {
+        8
+    } else {
+        fail Refus { raison: .Schema }
+    }
+    if debut >= url.len() {
+        fail Refus { raison: .SansHote }
+    }
+    let premier = url.byte(debut)
+    if premier == '/' || premier == '?' || premier == '#' {
+        fail Refus { raison: .SansHote }
+    }
+    let lue = try { std.url.parse(url)? } catch { std.Malformed { .. } => fail Refus { raison: .SansHote } }
+    if lue.host.len() == 0 {
+        fail Refus { raison: .SansHote }
+    }
+}
+
+/// `url` commence par `debut`, majuscules ou minuscules.
+priv fn commence_par(url: str, debut: str) -> bool {
+    url.len() >= debut.len() && std.bytes.eq_ignore_ascii_case(url, 0, debut.len(), debut)
+}
+
+/// D'ou viennent les codes courts. Un service, pour que les tests puissent les choisir.
+pub service Tirage {
+    fn code() -> str fails { std.os.Errno };
+}
+
+/// Des codes tires au hasard du systeme, chaque caractere avec la meme chance.
+pub layer Tirage.Hasard: Tirage needs { std.sys.Random } {
+    fn code() -> str fails { std.os.Errno } {
+        let code = ""
+        for _ in 0..LONGUEUR_CODE {
+            let i = std.rand.below(36)?
+            code.push(ALPHABET[i..i + 1])
+        }
+        code
+    }
+}
+
+/// Cree la table si elle manque.
+pub fn preparer() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(
+        "CREATE TABLE IF NOT EXISTS liens(code TEXT PRIMARY KEY, url TEXT NOT NULL, clics INTEGER NOT NULL DEFAULT 0)",
+    )?
+}
+
+/// Verifie `url` et l'enregistre sous un code libre. Un code deja pris n'est jamais ecrase :
+/// l'insertion ne fait rien et un autre code est tire.
+pub fn creer(url: str) -> Lien needs { sql.Db, Tirage } fails { Refus, PlusDeCode, sql.Error, std.os.Errno } {
+    verifier_url(url)?
+    for _ in 0..ESSAIS {
+        let code = Tirage.code()?
+        let ecrits = sql"INSERT INTO liens(code, url) VALUES($code, $url) ON CONFLICT(code) DO NOTHING".exec()?
+        if ecrits == 1 {
+            return Lien { code, url: url.clone(), clics: 0 }
+        }
+    }
+    fail PlusDeCode {}
+}
+
+/// Compte un clic et rend l'adresse, ou `None` si le code est inconnu. Une seule requete :
+/// deux clics en meme temps comptent bien deux fois.
+pub fn cliquer(code: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let lu = sql"UPDATE liens SET clics = clics + 1 WHERE code = $code RETURNING code, url, clics".returning_opt<Lien>()?
+    lu.map({ move l => l.url.clone() })
+}
+
+/// L'adresse d'un code, sans compter de clic.
+pub fn chercher(code: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    lire(code)?.map({ move l => l.url.clone() })
+}
+
+/// Le lien et son compteur.
+pub fn lire(code: str) -> Option<Lien> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT code, url, clics FROM liens WHERE code = $code".query_opt<Lien>()?
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "particules"
+    version: "0.1.0"
+    entry: "particules.step"
+    ffi: Ffi { symbols: ["particle_count", "init", "step", "resize"] }
+}

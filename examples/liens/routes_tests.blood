@@ -1,0 +1,183 @@
+namespace liens
+
+priv fn texte(r: http.Response) -> str fails { std.Malformed } {
+    std.bytes.to_str(r.body.as_bytes())?
+}
+
+priv fn creer_par_http(corps: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/liens", "", corps)
+}
+
+priv fn cree_de(r: http.Response) -> Cree fails { std.Malformed, std.json.Bad } {
+    std.json.decode<Cree>(texte(r)?)?
+}
+
+priv fn lien_de(r: http.Response) -> Lien fails { std.Malformed, std.json.Bad } {
+    std.json.decode<Lien>(texte(r)?)?
+}
+
+test "creer un lien : 201, un code court et l'adresse" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        let r = creer_par_http(r#"{"url": "https://exemple.test/page"}"#)
+        assert r.status == 201
+        let cree = cree_de(r)?
+        assert cree.code.len() == 7
+        assert cree.url == "https://exemple.test/page"
+        assert texte(r)? == "{\"code\":\"${cree.code}\",\"url\":\"https://exemple.test/page\"}"
+    }
+}
+
+test "suivre un lien : 302 avec Location, puis le compteur vaut 2" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        let code = cree_de(creer_par_http(r#"{"url": "https://exemple.test/page"}"#))?.code
+        for _ in 0..2 {
+            let r = http.call(.Get, "/$code")
+            assert r.status == 302
+            assert r.header("Location") == .Some("https://exemple.test/page")
+        }
+        let c = http.call(.Get, "/liens/$code")
+        assert c.status == 200
+        assert lien_de(c)? == Lien { code: code.clone(), url: "https://exemple.test/page", clics: 2 }
+        assert lien_de(http.call(.Get, "/liens/$code"))?.clics == 2
+    }
+}
+
+test "HEAD annonce la redirection sans compter de clic" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        let code = cree_de(creer_par_http(r#"{"url": "https://exemple.test/page"}"#))?.code
+        let r = http.call(.Head, "/$code")
+        assert r.status == 302
+        assert r.header("Location") == .Some("https://exemple.test/page")
+        assert http.call(.Head, "/inconnu").status == 404
+        assert lien_de(http.call(.Get, "/liens/$code"))?.clics == 0
+    }
+}
+
+test "un code inconnu repond 404, jamais 302" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        for chemin in ["/zzzzzzz", "/liens/zzzzzzz", "/liens", "/%27%20OR%201=1", "/a/b/c", "/"] {
+            let r = http.call(.Get, chemin)
+            assert r.status == 404 || r.status == 405
+            assert r.header("Location") == .None
+        }
+        let r = http.call(.Get, "/zzzzzzz")
+        assert r.status == 404
+        assert texte(r)? == "{\"erreur\":\"lien inconnu\"}"
+    }
+}
+
+test "une adresse refusee repond 400 avec un message" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        let r = creer_par_http(r#"{"url": "javascript:alert(1)"}"#)
+        assert r.status == 400
+        assert texte(r)? == "{\"erreur\":\"l'adresse doit commencer par http:// ou https://\"}"
+        for corps in [
+            r#"{"url": ""}"#,
+            r#"{"url": "data:text/plain,x"}"#,
+            r#"{"url": "file:///etc/passwd"}"#,
+            r#"{"url": "http://"}"#,
+            r#"{"url": "https://exemple.test/\r\nX: 1"}"#,
+        ] {
+            assert creer_par_http(corps).status == 400
+        }
+        assert sql"SELECT count(*) FROM liens".scalar<i64>()? == 0
+    }
+}
+
+test "un corps illisible repond 400 sans rien casser" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        let profond = ""
+        for _ in 0..5000 {
+            profond.push("[")
+        }
+        for corps in [
+            "",
+            "bonjour",
+            "{",
+            "[]",
+            "null",
+            "{}",
+            r#"{"url": 5}"#,
+            r#"{"url": null}"#,
+            r#"{"url": "https://exemple.test"} et la suite"#,
+            profond,
+            "{\"autre\": $profond",
+        ] {
+            let r = creer_par_http(corps)
+            assert r.status == 400
+            assert texte(r)? == "{\"erreur\":\"JSON illisible : attendu {\\\"url\\\": \\\"https://...\\\"}\"}"
+        }
+        assert creer_par_http(r#"{"url": "https://exemple.test"}"#).status == 201
+    }
+}
+
+test "un corps trop gros repond 413" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        preparer()?
+        let gros = "{\"url\": \"https://exemple.test/"
+        while gros.len() <= CORPS_MAX {
+            gros.push("aaaaaaaaaaaaaaaa")
+        }
+        gros.push("\"}")
+        assert creer_par_http(gros).status == 413
+        assert sql"SELECT count(*) FROM liens".scalar<i64>()? == 0
+    }
+}
+
+test "une base cassee repond 500 sans montrer le detail" {
+    provide {
+        std.sys.Clock.Fixed, sql.sqlite.Memory, std.sys.Random.Live, Tirage.Hasard,
+        std.sys.Stdio.Null, Liens.Serveur, Liens.Http.App,
+    } {
+        let r = http.call(.Get, "/abc1234")
+        assert r.status == 500
+        assert r.header("Location") == .None
+        assert texte(r)? == "{\"erreur\":\"erreur interne\"}"
+        assert http.call(.Get, "/liens/abc1234").status == 500
+        assert creer_par_http(r#"{"url": "https://exemple.test"}"#).status == 500
+    }
+}
+
+test "le serveur n'ecoute que sur 127.0.0.1" {
+    assert reglages().addr == http.LOOPBACK
+    assert reglages().addr != http.ANY_ADDR
+    assert reglages().config.max_body == CORPS_MAX
+}
+
+test "les arguments par defaut et les arguments donnes" {
+    let a = cli.parse<Args>([])?
+    assert a.port == 8787
+    assert a.base == "liens.db"
+    let b = cli.parse<Args>(["--port", "9000", "--base", "/tmp/x.db"])?
+    assert b.port == 9000
+    assert b.base == "/tmp/x.db"
+    let trop = try cli.parse<Args>(["--port", "70000"])
+    assert trop.is_err()
+}

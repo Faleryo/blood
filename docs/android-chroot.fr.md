@@ -29,9 +29,12 @@ Le processeur n'a pas eu besoin de `BLOOD_CPU=generic` : il a les instructions `
 | Premier `blood run` du meme projet | 1,4 s |
 | `blood build` d'un outil de 200 lignes sur `std` seul ([`examples/place`](../examples/place/README.md)) | 41 s, binaire de 602 Ko |
 | `blood build` d'un ecran `pkg/tui` de 300 lignes ([`examples/moniteur`](../examples/moniteur/README.md)) | 83 s, binaire de 910 Ko |
+| `blood build` d'un serveur `pkg/http` + `sql.sqlite` ([`examples/liens`](../examples/liens/README.md)) | plusieurs minutes la premiere fois, 15 s apres une correction ; binaire de 5,5 Mo |
+| `blood build --target wasm32-unknown-unknown` ([`examples/particules`](../examples/particules/README.md)) | 1 min 46 la premiere fois, puis 6 a 12 s ; module de 13 Ko |
 
-La boucle `test` / `check` / `lint` reste rapide. C'est la compilation finale qui coute, et elle se
-lance une seule fois a la fin.
+La boucle `test` / `check` / `lint` reste rapide. C'est la compilation finale qui coute, surtout
+la premiere d'un projet. Deux compilations en meme temps se genent sur un telephone : elles sont
+passees une par une, derriere un verrou (`flock`).
 
 ## Le stockage partage d'Android
 
@@ -43,6 +46,9 @@ droits fixes.
 - Le binaire de `blood build -o` doit aller dans un dossier qui autorise l'execution.
 - Git y demande `safe.directory`, puis `core.fileMode false`, `core.symlinks false` et
   `core.ignorecase true`.
+- Une base `bsqlite` ne peut pas y vivre : `sql.sqlite.Open` sur un fichier de ce dossier echoue
+  avec `Error.Usage` et laisse un fichier vide. Ce montage refuse aussi `flock`. La base va dans
+  un dossier ordinaire.
 
 ## Ce qui a surpris
 
@@ -57,11 +63,20 @@ droits fixes.
 - **Essayer un ecran sans terminal.** `tui.TestApp` dessine en memoire. Pour le programme
   compile, un pseudo-terminal suffit (70 colonnes sur 26 lignes ici) : on lit ce qu'il ecrit, on
   envoie `q`, on verifie le code de sortie.
+- **`ffi.symbols` se verifie a la compilation.** Pour un module WebAssembly, chaque `@export`
+  doit etre nomme dans `ffi: Ffi { symbols: [...] }`. S'il en manque un, `blood check` reste vert
+  et c'est `blood build` qui refuse (`ffi.symbols does not admit C symbol`).
+- **Une route `GET` repond aussi a `HEAD`.** Dans `examples/liens`, `curl -I` aurait compte un
+  clic. La route lit la methode et ne compte que les `GET`.
+- **Le navigateur du telephone.** Un module WebAssembly se charge par `fetch`, refuse sur une
+  page ouverte en `file://`. `examples/particules` met donc le module en base64 dans un seul
+  fichier HTML, qui s'ouvre depuis le dossier des telechargements.
 
 ## Pas essaye
 
 - L'interface native `pkg/ui` (elle demande un pilote Vulkan et `wgpu-native`).
-- `pkg/http`, `pkg/sql` et `bsqlite`.
-- La cible WebAssembly.
+- `examples/particules` dans le navigateur du telephone avec un vrai doigt : l'essai s'est fait
+  dans node et dans Chromium sans ecran, a la taille d'un telephone.
+- `examples/liens` sur la duree, avec une coupure de courant ou un client lent.
 - Un compilateur plus recent que 0.0.26 : la commande `blood-dev build-example` citee par les
   autres exemples n'existe pas encore dans cette version.

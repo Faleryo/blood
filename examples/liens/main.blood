@@ -1,0 +1,73 @@
+/// `liens` : un raccourcisseur de liens avec compteur de clics, sur 127.0.0.1.
+namespace liens
+
+/// `liens [--port N] [--base FICHIER]` : sert les liens ranges dans FICHIER.
+@derive(cli.Command)
+@cli.Command(name: "liens")
+pub struct Args {
+    @cli.Command(help: "Port d'ecoute sur 127.0.0.1", default: "8787")
+    pub port: u16,
+    @cli.Command(help: "Fichier SQLite des liens", default: "liens.db")
+    pub base: str,
+}
+
+/// L'adresse d'ecoute (toujours 127.0.0.1) et les limites du serveur.
+pub fn reglages() -> http.ServeOptions {
+    http.ServeOptions { addr: http.LOOPBACK, config: http.Config { max_body: CORPS_MAX } }
+}
+
+/// Ecoute sur 127.0.0.1 jusqu'a Ctrl-C ou `kill`. Rend le code de sortie.
+priv fn ecouter(args: Args) -> u8 needs { std.sys.Host, http.App } {
+    try {
+        let ecoute = http.listen_on(reglages().addr, args.port)?
+        defer { std.sys.Net.close(move ecoute) ?? () }
+        let signaux = std.sys.Signals.open([.Int, .Term])?
+        defer signaux.close() ?? ()
+        std.sys.Stdio.eprintln("liens : http://127.0.0.1:${args.port} (base ${args.base})")
+        http.serve_on_signals(ecoute, signaux, reglages(), { _ => .Continue })?
+        0
+    } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("liens : impossible d'ecouter sur le port ${args.port} : $kind $path")
+            1
+        },
+        e => {
+            std.sys.Stdio.eprintln("liens : routes invalides : $e")
+            1
+        },
+    }
+}
+
+/// Ouvre la base, cree la table si besoin, puis sert.
+priv fn servir(args: Args) -> u8 needs { std.sys.Host } {
+    try {
+        provide { sql.sqlite.Open(args.base.clone(), .{}), Tirage.Hasard, Liens.Serveur, Liens.Http.App } {
+            preparer()?
+            ecouter(args)
+        }
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("liens : base ${args.base} inutilisable : $e")
+            if e is .Usage {
+                std.sys.Stdio.eprintln("liens : ce dossier refuse peut-etre l'ecriture de SQLite (stockage partage d'Android) ; choisir --base ailleurs")
+            }
+            1
+        },
+    }
+}
+
+/// L'entree du programme : lit les arguments puis sert.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let args = cli.parse<Args>(std.os.args())?
+            if args.port == 0 {
+                std.sys.Stdio.eprintln("liens : le port doit etre entre 1 et 65535")
+                return 2
+            }
+            servir(args)
+        } catch {
+            u => cli.report(u),
+        }
+    }
+}

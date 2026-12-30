@@ -32,6 +32,8 @@ its own build steps.
 | [`llm-gateway/`](llm-gateway/README.md) | Streaming LLM reverse proxy on `pkg/http` with a 1,024-stream loopback self-test |
 | [`place/`](place/README.md) | A 200-line disk-usage ranking on `std` alone: `@derive(cli.Command)`, hard links counted once, and tests on `std.sys.MemFs` (README and comments in French) |
 | [`moniteur/`](moniteur/README.md) | A live memory and CPU monitor for Linux on `pkg/tui`: `tick_ms` refresh from `/proc`, a `tui.TestApp` screen test, and the three `Dep`s a TUI needs (README and comments in French) |
+| [`liens/`](liens/README.md) | A link shortener with a click counter on `pkg/http` and `sql.sqlite`: `@derive(http.Api)` routes tested without a socket, `sql"..."` parameters, one-statement counting (README and comments in French) |
+| [`particules/`](particules/README.md) | 1,500 particles that follow a finger: physics in Blood compiled to `wasm32`, `@export` with `ffi.symbols`, state read from module memory, one self-contained HTML file (README and comments in French) |
 
 CI does not build this folder. Use the steps in each README to try it.
 

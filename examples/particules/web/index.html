@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<!-- Rien ne peut venir d'Internet : la politique ci-dessous le refuse. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#070a14">
+<link rel="icon" href="data:,">
+<title>Particules</title>
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background: #070a14;
+    color: #cfd8ff;
+    font: 15px/1.4 system-ui, sans-serif;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #hint {
+    position: fixed;
+    left: 16px;
+    right: 16px;
+    bottom: calc(28px + env(safe-area-inset-bottom));
+    text-align: center;
+    letter-spacing: 0.04em;
+    opacity: 0.6;
+    pointer-events: none;
+    text-shadow: 0 0 4px #070a14, 0 0 10px #070a14;
+    transition: opacity 0.8s;
+  }
+  #hint.gone { opacity: 0; }
+</style>
+</head>
+<body>
+<canvas></canvas>
+<p id="hint">Touche l'écran</p>
+<script>
+"use strict";
+// Vide ici ; fabrique.js y met le module pour particules.html.
+const WASM_BASE64 = "";
+
+// Ce script ne fait que le lien : la physique est dans main.blood.
+const BACKGROUND = "#070a14";
+const TRAIL = "rgba(7, 10, 20, 0.28)";
+const DOT = 9;
+
+const canvas = document.querySelector("canvas");
+const ctx = canvas.getContext("2d", { alpha: false });
+const hint = document.getElementById("hint");
+const finger = { id: null, x: 0, y: 0 };
+
+function sprite(color) {
+  const c = document.createElement("canvas");
+  c.width = c.height = 32;
+  const g = c.getContext("2d");
+  const glow = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  glow.addColorStop(0, "rgba(" + color + ", 1)");
+  glow.addColorStop(0.3, "rgba(" + color + ", 0.75)");
+  glow.addColorStop(1, "rgba(" + color + ", 0)");
+  g.fillStyle = glow;
+  g.fillRect(0, 0, 32, 32);
+  return c;
+}
+
+const CALM = [sprite("80, 130, 255"), sprite("150, 110, 255")];
+const LIVELY = sprite("70, 225, 230");
+const FAST = sprite("255, 180, 110");
+
+async function wasmBytes() {
+  if (WASM_BASE64) {
+    return Uint8Array.from(atob(WASM_BASE64), (c) => c.charCodeAt(0));
+  }
+  const reply = await fetch("particules.wasm");
+  if (!reply.ok) throw new Error("particules.wasm introuvable (" + reply.status + ")");
+  return reply.arrayBuffer();
+}
+
+function fail(error) {
+  console.error(error);
+  const opened = location.protocol === "file:" && !WASM_BASE64;
+  hint.className = "";
+  hint.textContent = opened
+    ? "Ouvre plutôt le fichier particules.html."
+    : "La page n'a pas pu démarrer : " + error.message;
+}
+
+async function start() {
+  const { instance } = await WebAssembly.instantiate(await wasmBytes(), {});
+  const sim = instance.exports;
+  if (sim.__wasm_call_ctors) sim.__wasm_call_ctors();
+
+  // Une seule allocation, au depart : quatre f32 (x, y, vx, vy) par particule.
+  const count = sim.particle_count() >>> 0;
+  const ptr = sim.blood_alloc(count * 16, 16) >>> 0;
+  if (!ptr) throw new Error("mémoire insuffisante");
+  let state = new Float32Array(sim.memory.buffer, ptr, count * 4);
+
+  let width = 0;
+  let height = 0;
+  let frameId = 0;
+  let last = 0;
+
+  function fit() {
+    const w = Math.max(1, canvas.clientWidth);
+    const h = Math.max(1, canvas.clientHeight);
+    const ratio = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * ratio);
+    canvas.height = Math.round(h * ratio);
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+    ctx.fillStyle = BACKGROUND;
+    ctx.fillRect(0, 0, w, h);
+    if (width) sim.resize(ptr, count, width, height, w, h);
+    width = w;
+    height = h;
+  }
+
+  function draw() {
+    if (state.buffer !== sim.memory.buffer) {
+      state = new Float32Array(sim.memory.buffer, ptr, count * 4);
+    }
+    ctx.globalCompositeOperation = "source-over";
+    ctx.fillStyle = TRAIL;
+    ctx.fillRect(0, 0, width, height);
+    ctx.globalCompositeOperation = "lighter";
+    for (let i = 0; i < count; i++) {
+      const at = i * 4;
+      const vx = state[at + 2];
+      const vy = state[at + 3];
+      const speed2 = vx * vx + vy * vy;
+      const dot = speed2 < 1600 ? CALM[i & 1] : speed2 < 90000 ? LIVELY : FAST;
+      ctx.drawImage(dot, state[at] - DOT / 2, state[at + 1] - DOT / 2, DOT, DOT);
+    }
+  }
+
+  function frame(now) {
+    const dt = last ? (now - last) / 1000 : 0;
+    last = now;
+    try {
+      sim.step(ptr, count, dt, width, height, finger.x, finger.y, finger.id === null ? 0 : 1);
+      draw();
+    } catch (error) {
+      frameId = 0;
+      fail(error);
+      return;
+    }
+    frameId = requestAnimationFrame(frame);
+  }
+
+  function play() {
+    if (frameId) return;
+    last = 0;
+    frameId = requestAnimationFrame(frame);
+  }
+
+  function pause() {
+    cancelAnimationFrame(frameId);
+    frameId = 0;
+    finger.id = null;
+  }
+
+  function follow(event) {
+    finger.x = event.clientX;
+    finger.y = event.clientY;
+  }
+
+  function release(event) {
+    if (event.pointerId === finger.id) finger.id = null;
+  }
+
+  canvas.addEventListener("pointerdown", (event) => {
+    if (finger.id !== null || event.button !== 0) return;
+    finger.id = event.pointerId;
+    follow(event);
+    canvas.setPointerCapture(event.pointerId);
+    hint.className = "gone";
+  });
+  canvas.addEventListener("pointermove", (event) => {
+    if (event.pointerId === finger.id) follow(event);
+  });
+  canvas.addEventListener("pointerup", release);
+  canvas.addEventListener("pointercancel", release);
+  canvas.addEventListener("lostpointercapture", release);
+  // Un appui long ne doit pas ouvrir de menu.
+  canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+  window.addEventListener("resize", fit);
+  document.addEventListener("visibilitychange", () => (document.hidden ? pause() : play()));
+
+  fit();
+  sim.init(ptr, count, width, height, (Math.random() * 4294967296) >>> 0);
+  if (!document.hidden) play();
+}
+
+start().catch(fail);
+</script>
+</body>
+</html>

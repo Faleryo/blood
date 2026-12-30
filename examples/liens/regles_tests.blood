@@ -1,0 +1,213 @@
+namespace liens
+
+/// Un tirage ecrit d'avance : il rend les codes de la liste dans l'ordre, puis repete le dernier.
+/// Il sert a provoquer une collision a coup sur.
+priv layer Tirage.Suite(codes: Vec<str>): Tirage {
+    let rang: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+
+    fn code() -> str fails { std.os.Errno } {
+        let i = std.sync.Shared.with_mutex(rang, { mut r =>
+            let actuel = r
+            r = actuel + 1
+            actuel
+        })
+        codes[std.num.min(i, codes.len() - 1)].clone()
+    }
+}
+
+priv fn refus_de(url: str) -> Option<Raison> {
+    try {
+        verifier_url(url)?
+        Option<Raison>.None
+    } catch {
+        Refus { raison } => .Some(raison)
+    }
+}
+
+priv fn url_de(longueur: u64) -> str {
+    let url = "https://exemple.test/"
+    while url.len() < longueur {
+        url.push("a")
+    }
+    url
+}
+
+test "les adresses http et https sont acceptees" {
+    assert refus_de("http://exemple.test") == .None
+    assert refus_de("https://exemple.test/page?a=1&b=2#haut") == .None
+    assert refus_de("HTTPS://Exemple.Test/Page") == .None
+    assert refus_de("http://127.0.0.1:8080/x") == .None
+    assert refus_de("http://[::1]/x") == .None
+}
+
+test "les autres schemas sont refuses" {
+    assert refus_de("javascript:alert(1)") == .Some(.Schema)
+    assert refus_de("javascript://exemple.test/%0Aalert(1)") == .Some(.Schema)
+    assert refus_de("data:text/html,bonjour") == .Some(.Schema)
+    assert refus_de("file:///etc/passwd") == .Some(.Schema)
+    assert refus_de("ftp://exemple.test/x") == .Some(.Schema)
+    assert refus_de("exemple.test/page") == .Some(.Schema)
+    assert refus_de("//exemple.test/page") == .Some(.Schema)
+    assert refus_de("http:exemple.test") == .Some(.Schema)
+    assert refus_de("https:/exemple.test") == .Some(.Schema)
+}
+
+test "une adresse vide ou sans hote est refusee" {
+    assert refus_de("") == .Some(.Vide)
+    assert refus_de("http://") == .Some(.SansHote)
+    assert refus_de("https://") == .Some(.SansHote)
+    assert refus_de("http:///page") == .Some(.SansHote)
+    assert refus_de("http://?q=1") == .Some(.SansHote)
+    assert refus_de("http://#haut") == .Some(.SansHote)
+    assert refus_de("http://:80/page") == .Some(.SansHote)
+    assert refus_de("http://moi@/page") == .Some(.SansHote)
+}
+
+test "espaces, retours a la ligne, barres inverses et accents sont refuses" {
+    assert refus_de("https://exemple.test/a b") == .Some(.Caractere)
+    assert refus_de(" https://exemple.test") == .Some(.Caractere)
+    assert refus_de("https://exemple.test/\r\nSet-Cookie:x=1") == .Some(.Caractere)
+    assert refus_de("https://exemple.test/\n") == .Some(.Caractere)
+    assert refus_de("https:\\\\exemple.test") == .Some(.Caractere)
+    assert refus_de("https://exemple.test/é") == .Some(.Caractere)
+}
+
+test "2000 caracteres passent, 2001 sont refuses" {
+    assert url_de(2000).len() == 2000
+    assert refus_de(url_de(2000)) == .None
+    assert refus_de(url_de(2001)) == .Some(.TropLongue)
+}
+
+test "le code tire au hasard : sept lettres minuscules ou chiffres" {
+    provide { std.sys.Random.Live, Tirage.Hasard } {
+        let vus: Set<str> = Set.new()
+        for _ in 0..200 {
+            let code = Tirage.code()?
+            assert code.len() == 7
+            for i in 0..code.len() {
+                let c = code.byte(i)
+                assert (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+            }
+            let _ = vus.insert(move code)
+        }
+        assert vus.len() == 200
+    }
+}
+
+test "creer puis lire un lien" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234"]) } {
+        preparer()?
+        let cree = creer("https://exemple.test/page")?
+        assert cree.code == "abc1234"
+        assert cree.url == "https://exemple.test/page"
+        assert cree.clics == 0
+        assert lire("abc1234")? == .Some(cree)
+        assert lire("zzzzzzz")? == .None
+    }
+}
+
+test "une adresse refusee n'ecrit rien" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234"]) } {
+        preparer()?
+        let r: Option<Lien> = try creer("javascript:alert(1)")
+        assert r == .None
+        assert sql"SELECT count(*) FROM liens".scalar<i64>()? == 0
+    }
+}
+
+test "chaque clic compte une fois" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234", "def5678"]) } {
+        preparer()?
+        let a = creer("https://exemple.test/a")?
+        let b = creer("https://exemple.test/b")?
+        assert cliquer(a.code)? == .Some("https://exemple.test/a")
+        assert cliquer(a.code)? == .Some("https://exemple.test/a")
+        assert lire(a.code)?.map({ move l => l.clics }) == .Some(2i64)
+        assert lire(b.code)?.map({ move l => l.clics }) == .Some(0i64)
+    }
+}
+
+test "chercher une adresse ne compte pas de clic" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234"]) } {
+        preparer()?
+        let a = creer("https://exemple.test/a")?
+        assert chercher(a.code)? == .Some("https://exemple.test/a")
+        assert chercher("zzzzzzz")? == .None
+        assert lire(a.code)?.map({ move l => l.clics }) == .Some(0i64)
+    }
+}
+
+test "un code inconnu ne cree rien et ne compte rien" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234"]) } {
+        preparer()?
+        let _ = creer("https://exemple.test/a")?
+        assert cliquer("zzzzzzz")? == .None
+        assert cliquer("' OR '1'='1")? == .None
+        assert cliquer("%")? == .None
+        assert sql"SELECT count(*) FROM liens".scalar<i64>()? == 1
+        assert sql"SELECT sum(clics) FROM liens".scalar<i64>()? == 0
+    }
+}
+
+test "du SQL dans une adresse reste du texte" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234"]) } {
+        preparer()?
+        let piege = "https://exemple.test/');DELETE/**/FROM/**/liens;--"
+        let cree = creer(piege)?
+        assert cliquer(cree.code)? == .Some(piege.clone())
+        assert sql"SELECT count(*) FROM liens".scalar<i64>()? == 1
+    }
+}
+
+test "un code deja pris n'ecrase pas l'ancien lien" {
+    provide {
+        std.sys.Clock.Fixed,
+        sql.sqlite.Memory,
+        Tirage.Suite(["aaaaaaa", "aaaaaaa", "bbbbbbb"]),
+    } {
+        preparer()?
+        let premier = creer("https://exemple.test/premier")?
+        assert cliquer(premier.code)?.is_some()
+        let second = creer("https://exemple.test/second")?
+        assert second.code == "bbbbbbb"
+        assert lire("aaaaaaa")?.map({ move l => l.url.clone() }) == .Some("https://exemple.test/premier")
+        assert lire("aaaaaaa")?.map({ move l => l.clics }) == .Some(1i64)
+    }
+}
+
+test "si tous les codes tires sont pris, la creation echoue proprement" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["aaaaaaa"]) } {
+        preparer()?
+        let _ = creer("https://exemple.test/premier")?
+        let r: Option<Lien> = try creer("https://exemple.test/second")
+        assert r == .None
+        assert lire("aaaaaaa")?.map({ move l => l.url.clone() }) == .Some("https://exemple.test/premier")
+        assert sql"SELECT count(*) FROM liens".scalar<i64>()? == 1
+    }
+}
+
+test "preparer une deuxieme fois garde les liens" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory, Tirage.Suite(["abc1234"]) } {
+        preparer()?
+        let _ = creer("https://exemple.test/a")?
+        preparer()?
+        assert lire("abc1234")?.is_some()
+    }
+}
+
+test "un fichier rouvert garde les liens et le compteur" {
+    provide { std.sys.Host, Tirage.Suite(["abc1234"]) } {
+        let dossier = std.r#test.TempDir.with_prefix("liens-")?
+        defer dossier.close() ?? ()
+        let base = dossier.join("liens.db")?
+        provide { sql.sqlite.Open(base.clone(), .{}) } {
+            preparer()?
+            let _ = creer("https://exemple.test/garde")?
+            assert cliquer("abc1234")?.is_some()
+        }
+        provide { sql.sqlite.Open(base.clone(), .{}) } {
+            preparer()?
+            assert lire("abc1234")?.map({ move l => l.clics }) == .Some(1i64)
+        }
+    }
+}
